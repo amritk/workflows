@@ -12,6 +12,8 @@ import {
   aur,
   formula,
   formulaClass,
+  installer,
+  installerEnv,
   launcher,
   libraryPackage,
   mainPackage,
@@ -501,6 +503,228 @@ describe("releasePleaseCheck", () => {
   it("refuses a manifest that is missing the package or disagrees with package.json", () => {
     assert.throws(() => releasePleaseCheck(config(), {}, "."), /manifest has no version/)
     assert.throws(() => releasePleaseCheck(config(), { ".": "0.1.0" }, ".", "0.2.0"), /0\.1\.0, but package.json's version is 0\.2\.0/)
+  })
+})
+
+describe("installer", () => {
+  const flags = { bin: "tool", version: "1.2.3", repo: "owner/tool", signer: "amritk/workflows/.github/workflows/release.yml" }
+
+  // This machine's asset, or undefined where no target runs here.
+  const here = Object.entries(TARGETS).find(([, t]) => t.os === process.platform && t.cpu === process.arch)?.[0]
+
+  /**
+   * A release of `tool` for this machine under a file:// URL: the tarball, a
+   * SHA256SUMS listing it (or `sums`), and the binary printing `printed`.
+   */
+  const fakeRelease = ({ version = "1.2.3", printed = `tool ${version}`, sums } = {}) => {
+    const dir = temp()
+    const top = path.join(dir, "stage", `tool-${version}-${here}`)
+    fs.mkdirSync(path.join(top, "bin"), { recursive: true })
+    fs.writeFileSync(path.join(top, "bin", "tool"), `#!/bin/sh\necho '${printed}'\n`, { mode: 0o755 })
+    fs.writeFileSync(path.join(top, "LICENSE"), "MIT\n")
+    const tarball = tarballName("tool", version, here)
+    const tar = spawnSync("tar", ["-czf", path.join(dir, tarball), "-C", path.join(dir, "stage"), `tool-${version}-${here}`])
+    assert.equal(tar.status, 0, String(tar.stderr))
+    const hash = spawnSync("sh", ["-c", 'sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"', "sh", tarball], { cwd: dir, encoding: "utf8" })
+    fs.writeFileSync(path.join(dir, "SHA256SUMS"), sums ?? hash.stdout)
+    return dir
+  }
+
+  /**
+   * A bin directory holding a `gh` that is signed in and verifies with exit
+   * `verify` (null: a `gh` that is signed out), put first on PATH.
+   */
+  const fakeGh = (verify) => {
+    const dir = temp()
+    const body =
+      verify === null
+        ? "exit 1"
+        : `case "$1 $2 $3" in
+  "auth token "*) echo token ;;
+  "attestation verify --help") echo "--repo --signer-workflow --deny-self-hosted-runners" ;;
+  "attestation verify "*) echo "$@" > "${path.join(dir, "args")}"; exit ${verify} ;;
+  *) exit 1 ;;
+esac`
+    fs.writeFileSync(path.join(dir, "gh"), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+    return dir
+  }
+
+  /** Runs the rendered script with a fresh HOME and the fake release. */
+  const install = (args, { release, gh = fakeGh(null), home = temp(), env = {}, script = installer(flags) } = {}) => {
+    const file = path.join(temp(), "install.sh")
+    fs.writeFileSync(file, script)
+    const result = spawnSync("sh", [file, ...args], {
+      encoding: "utf8",
+      env: {
+        PATH: `${gh}:${process.env.PATH}`,
+        HOME: home,
+        SHELL: "/bin/bash",
+        TOOL_DOWNLOAD_URL: release === undefined ? "" : pathToFileURL(release).href,
+        ...env,
+      },
+    })
+    return { ...result, home, out: result.stdout + result.stderr }
+  }
+
+  it("fills every placeholder and is a valid POSIX shell script", () => {
+    const script = installer(flags)
+    assert.doesNotMatch(script, /@[A-Z_]+@/)
+    assert.match(script, /^REPO='owner\/tool'$/m)
+    assert.match(script, /^BIN='tool'$/m)
+    assert.match(script, /^VERSION='1\.2\.3'$/m)
+    assert.match(script, /^SIGNER='amritk\/workflows\/\.github\/workflows\/release\.yml'$/m)
+    assert.match(script, /^CHECK_VERSION='true'$/m)
+    assert.match(script, /TOOL_INSTALL/)
+    assert.match(script, /curl -fsSL https:\/\/github\.com\/owner\/tool\/releases\/latest\/download\/install\.sh \| sh/)
+    const file = path.join(temp(), "install.sh")
+    fs.writeFileSync(file, script)
+    const syntax = spawnSync("sh", ["-n", file], { encoding: "utf8" })
+    assert.equal(syntax.status, 0, syntax.stderr)
+  })
+
+  it("passes shellcheck", (t) => {
+    if (spawnSync("shellcheck", ["--version"]).status !== 0) {
+      t.skip("no shellcheck on this machine")
+      return
+    }
+    const file = path.join(temp(), "install.sh")
+    fs.writeFileSync(file, installer(flags))
+    const check = spawnSync("shellcheck", ["-s", "sh", file], { encoding: "utf8" })
+    assert.equal(check.status, 0, check.stdout)
+  })
+
+  it("names the environment variables after the command", () => {
+    assert.equal(installerEnv("nishfmt"), "NISHFMT")
+    assert.equal(installerEnv("my-tool.x"), "MY_TOOL_X")
+  })
+
+  it("refuses values that would need quoting in the script", () => {
+    assert.throws(() => installer({ ...flags, bin: "to'ol" }), /not a command name/)
+    assert.throws(() => installer({ ...flags, bin: "-tool" }), /not a command name/)
+    assert.throws(() => installer({ ...flags, repo: "owner/tool/x" }), /not an owner\/repository/)
+    assert.throws(() => installer({ ...flags, version: "1.2.3/../x" }), /not a release version/)
+    assert.throws(() => installer({ ...flags, version: "v1.2.3" }), /not a release version/)
+    assert.throws(() => installer({ ...flags, signer: "amritk/workflows" }), /not a workflow path/)
+    assert.throws(() => installer({ ...flags, "check-version": "yes" }), /true or false/)
+    assert.throws(() => installer({ ...flags, signer: undefined }), /--signer is required/)
+  })
+
+  describe("run", { skip: here === undefined && "no release target for this machine" }, () => {
+    it("installs the release, puts it on PATH once, and uninstalls both", () => {
+      const release = fakeRelease()
+      const first = install([], { release })
+      assert.equal(first.status, 0, first.out)
+      const dir = path.join(first.home, ".tool")
+      assert.equal(spawnSync(path.join(dir, "bin", "tool"), { encoding: "utf8" }).stdout, "tool 1.2.3\n")
+      assert.ok(fs.existsSync(path.join(dir, "LICENSE")))
+      assert.equal(fs.readFileSync(path.join(dir, ".install-receipt"), "utf8"), `owner/tool tool\n1.2.3\n${here}\n`)
+      assert.match(first.out, /SHA-256 matches SHA256SUMS/)
+      assert.match(first.out, /attestation not checked: gh is not signed in/)
+      const rc = path.join(first.home, ".bashrc")
+      assert.match(fs.readFileSync(rc, "utf8"), /^# >>> tool >>>\n.*\nexport PATH='.*\/\.tool\/bin':"\$PATH"\n# <<< tool <<<\n$/)
+
+      const again = install([], { release, home: first.home })
+      assert.equal(again.status, 0, again.out)
+      assert.match(again.out, /tool 1\.2\.3 is already in/)
+      assert.equal(fs.readFileSync(rc, "utf8").match(/>>> tool >>>/g).length, 1)
+
+      fs.appendFileSync(rc, "alias keep=1\n")
+      const gone = install(["--uninstall"], { home: first.home })
+      assert.equal(gone.status, 0, gone.out)
+      assert.ok(!fs.existsSync(dir))
+      assert.equal(fs.readFileSync(rc, "utf8"), "alias keep=1\n")
+    })
+
+    it("installs another version over an install, and leaves nothing beside it", () => {
+      const home = temp()
+      assert.equal(install([], { release: fakeRelease(), home }).status, 0)
+      const older = install(["v1.0.0", "--no-modify-path"], { release: fakeRelease({ version: "1.0.0" }), home })
+      assert.equal(older.status, 0, older.out)
+      assert.equal(spawnSync(path.join(home, ".tool", "bin", "tool"), { encoding: "utf8" }).stdout, "tool 1.0.0\n")
+      assert.deepEqual(fs.readdirSync(home).sort(), [".bashrc", ".tool"])
+    })
+
+    it("refuses a tarball whose digest is not the one SHA256SUMS gives", () => {
+      const release = fakeRelease({ sums: `${"0".repeat(64)}  ${tarballName("tool", "1.2.3", here)}\n` })
+      const result = install([], { release })
+      assert.equal(result.status, 1)
+      assert.match(result.out, /but SHA256SUMS says 0{64}; not installing it/)
+      assert.ok(!fs.existsSync(path.join(result.home, ".tool")))
+    })
+
+    it("refuses a release whose SHA256SUMS lists no tarball for this machine", () => {
+      const result = install([], { release: fakeRelease({ sums: "" }) })
+      assert.equal(result.status, 1)
+      assert.match(result.out, /lists no tool-1\.2\.3-.*\.tar\.gz in its SHA256SUMS/)
+    })
+
+    it("refuses a release with no SHA256SUMS", () => {
+      const release = fakeRelease()
+      fs.rmSync(path.join(release, "SHA256SUMS"))
+      const result = install([], { release })
+      assert.equal(result.status, 1)
+      assert.match(result.out, /has no release v1\.2\.3 with a SHA256SUMS/)
+    })
+
+    it("refuses a binary that does not print its version, unless the release turned that check off", () => {
+      const release = fakeRelease({ printed: "tool 0.0.0" })
+      const result = install([], { release })
+      assert.equal(result.status, 1)
+      assert.match(result.out, /printed "tool 0\.0\.0", which does not name 1\.2\.3/)
+      const unchecked = install([], { release, script: installer({ ...flags, "check-version": "false" }) })
+      assert.equal(unchecked.status, 0, unchecked.out)
+    })
+
+    it("checks the attestation with gh, pinned to the repository and the signer workflow", () => {
+      const gh = fakeGh(0)
+      const result = install([], { release: fakeRelease(), gh })
+      assert.equal(result.status, 0, result.out)
+      assert.match(result.out, /attestation verified/)
+      assert.match(
+        fs.readFileSync(path.join(gh, "args"), "utf8"),
+        /^attestation verify \S+tool-1\.2\.3-\S+\.tar\.gz --repo owner\/tool --signer-workflow amritk\/workflows\/\.github\/workflows\/release\.yml --deny-self-hosted-runners\n$/,
+      )
+      const refused = install([], { release: fakeRelease(), gh: fakeGh(1) })
+      assert.equal(refused.status, 1)
+      assert.match(refused.out, /gh attestation verify refused/)
+      assert.ok(!fs.existsSync(path.join(refused.home, ".tool")))
+    })
+
+    it("refuses an unchecked attestation when TOOL_REQUIRE_ATTESTATION=1", () => {
+      const result = install([], { release: fakeRelease(), env: { TOOL_REQUIRE_ATTESTATION: "1" } })
+      assert.equal(result.status, 1)
+      assert.match(result.out, /TOOL_REQUIRE_ATTESTATION=1, and the build provenance attestation cannot be checked/)
+    })
+
+    it("installs into --dir or TOOL_INSTALL, and leaves a directory that is not its own alone", () => {
+      const home = temp()
+      const into = path.join(home, "opt", "tool")
+      const result = install(["--dir", into, "--no-modify-path"], { release: fakeRelease(), home })
+      assert.equal(result.status, 0, result.out)
+      assert.ok(fs.existsSync(path.join(into, "bin", "tool")))
+      assert.ok(!fs.existsSync(path.join(home, ".bashrc")))
+      assert.match(result.out, /export PATH=".*\/opt\/tool\/bin:\$PATH"/)
+
+      const env = install([], { release: fakeRelease(), env: { TOOL_INSTALL: path.join(home, "env"), TOOL_NO_MODIFY_PATH: "1" }, home })
+      assert.equal(env.status, 0, env.out)
+      assert.ok(fs.existsSync(path.join(home, "env", "bin", "tool")))
+
+      const theirs = path.join(home, "theirs")
+      fs.mkdirSync(theirs)
+      fs.writeFileSync(path.join(theirs, "keep"), "")
+      const refused = install(["--dir", theirs], { release: fakeRelease(), home })
+      assert.equal(refused.status, 1)
+      assert.match(refused.out, /is in the way/)
+      const notRemoved = install(["--uninstall", "--dir", theirs], { home })
+      assert.equal(notRemoved.status, 1)
+      assert.deepEqual(fs.readdirSync(theirs), ["keep"])
+    })
+
+    it("refuses a version that could reach outside the release", () => {
+      const result = install(["../../x"], { release: fakeRelease() })
+      assert.equal(result.status, 1)
+      assert.match(result.out, /is not a release version/)
+    })
   })
 })
 

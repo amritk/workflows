@@ -115,6 +115,10 @@ on:
         description: Require `BIN --version` to print the version being released.
         type: boolean
         default: true
+      installer:
+        description: "In app mode, attach `install.sh` to the release: `curl -fsSL https://github.com/<owner>/<repo>/releases/latest/download/install.sh | sh` installs the tarball for the machine it runs on, checked against SHA256SUMS."
+        type: boolean
+        default: false
       summary:
         description: One line describing the program, for Homebrew and the AUR. Empty uses package.json's description.
         type: string
@@ -273,6 +277,7 @@ jobs:
           CHECK_VERSION: ${{ inputs.check-version }}
           NPM: ${{ inputs.npm }}
           WASM: ${{ inputs.wasm }}
+          INSTALLER: ${{ inputs.installer }}
           TAP: ${{ inputs.homebrew-tap }}
           AUR: ${{ inputs.aur-package }}
           SUMMARY: ${{ inputs.summary }}
@@ -297,6 +302,10 @@ jobs:
             fi
             if [ "$WASM" = "true" ]; then
               echo "::error::wasm builds a program as a wasm32-wasi module, so it needs mode app; a Nish library ships as source"
+              exit 1
+            fi
+            if [ "$INSTALLER" = "true" ]; then
+              echo "::error::installer writes an install script for the release's binaries, so it needs mode app"
               exit 1
             fi
           fi
@@ -368,6 +377,10 @@ jobs:
           if [ "$private" = "true" ] && { [ -n "$TAP" ] || [ -n "$AUR" ]; }; then
             # Homebrew and the AUR download the release's tarballs anonymously.
             echo "::error::Homebrew and the AUR need a public repository: they download the release tarballs, which a private repository's release does not serve to anyone signed out"
+            exit 1
+          fi
+          if [ "$private" = "true" ] && [ "$INSTALLER" = "true" ]; then
+            echo "::error::installer needs a public repository: install.sh downloads the release with curl, signed out"
             exit 1
           fi
           summary="${SUMMARY:-$(pkg .description)}"
@@ -870,15 +883,45 @@ jobs:
           # shellcheck disable=SC2086 # ASSETS is a list
           node "$WORKFLOWS/tools/release.mjs" main "$DIST" "$BIN" "$VERSION" $ASSETS
 
+      # Before SHA256SUMS, so the sums and the attestation cover it too.
+      - name: The install script
+        if: needs.plan.outputs.mode == 'app' && inputs.installer
+        env:
+          REPOSITORY: ${{ github.repository }}
+          SIGNER: ${{ needs.plan.outputs.workflows-repository }}/.github/workflows/release.yml
+          CHECK_VERSION: ${{ needs.plan.outputs.check-version }}
+        run: |
+          node "$WORKFLOWS/tools/release.mjs" installer --bin "$BIN" --version "$VERSION" --repo "$REPOSITORY" \
+            --signer "$SIGNER" --check-version "$CHECK_VERSION" > "$DIST/install.sh"
+          sh -n "$DIST/install.sh"
+
       - name: SHA256SUMS
         id: sums
         working-directory: ${{ runner.temp }}/dist
         run: |
           shopt -s nullglob
           files=(*.tar.gz *.tgz *.wasm)
+          if [ -f install.sh ]; then files+=(install.sh); fi
           sha256sum -- "${files[@]}" > SHA256SUMS
           cat SHA256SUMS
           { echo "sums<<SHA256SUMS_END"; cat SHA256SUMS; echo "SHA256SUMS_END"; } >> "$GITHUB_OUTPUT"
+
+      # The script the release attaches, run as a user would, against this
+      # release's own files rather than GitHub's: it checks the tarball against
+      # SHA256SUMS, unpacks it, runs its --version and installs it. No gh token
+      # reaches it, so it skips the attestation, which does not exist yet.
+      - name: The install script installs this machine's tarball
+        if: needs.plan.outputs.mode == 'app' && inputs.installer && contains(needs.plan.outputs.assets, 'x86_64-linux')
+        working-directory: ${{ runner.temp }}
+        run: |
+          prefix="$(printf '%s' "$BIN" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9' '_')"
+          home="$RUNNER_TEMP/install-home"
+          mkdir -p "$home"
+          env HOME="$home" SHELL=/bin/bash "${prefix}_DOWNLOAD_URL=file://$DIST" sh "$DIST/install.sh"
+          "$home/.$BIN/bin/$BIN" --version
+          grep -qF "$home/.$BIN/bin" "$home/.bashrc"
+          env HOME="$home" sh "$DIST/install.sh" --uninstall
+          test ! -e "$home/.$BIN"
 
       - name: The Homebrew formula and the AUR package can be written
         if: inputs.homebrew-tap != '' || inputs.aur-package != ''
