@@ -14,6 +14,10 @@ It has two modes:
     (one package per target plus a launcher);
   - **Homebrew**: a formula in your tap, for macOS and Linux;
   - **AUR**: a `-bin` package;
+  - with `installer`, an **install script**: `curl -fsSL
+    https://github.com/<owner>/<repo>/releases/latest/download/install.sh | sh`
+    installs the binary with nothing but `curl` and `tar`
+    ([Install script](#install-script));
   - with `wasm`, a **`wasm32-wasi` module** too: attached to the release, and
     on npm as a package that runs the same command on any platform Node runs
     on ([WebAssembly](#webassembly)).
@@ -34,7 +38,7 @@ Contents: [Use it](#use-it) ·
 [Versions and prereleases](#versions-and-prereleases) ·
 [Versioning](#versioning) ·
 [Security](#security) · [npm](#npm) · [WebAssembly](#webassembly) ·
-[Homebrew](#homebrew) · [AUR](#aur) ·
+[Homebrew](#homebrew) · [AUR](#aur) · [Install script](#install-script) ·
 [Private repositories](#private-repositories) · [Hooks](#hooks) ·
 [Inputs](#inputs) · [Verifying a release](#verifying-a-release) ·
 [Troubleshooting](#troubleshooting) ·
@@ -141,7 +145,9 @@ version, and a package.json if it publishes to npm.
    that package and checks the command installed on its own and through the
    launcher.
 5. **release** gathers every target's files, packs the npm package, writes
-   `SHA256SUMS`, checks the Homebrew formula and the PKGBUILD can be written,
+   the install script (with `installer`) and `SHA256SUMS`, installs this
+   runner's tarball with that script, checks the Homebrew formula and the
+   PKGBUILD can be written,
    then on a tag signs build provenance for every file and creates the GitHub
    release, with notes generated from the pull requests since the last one (or
    adds the files to the release that already exists, such as release-please's).
@@ -441,12 +447,48 @@ the binary's bytes (no strip). A prerelease's hyphen becomes an underscore in
 `pkgver`. The job pushes only to a server presenting the host key Arch Linux
 published for aur.archlinux.org.
 
+## Install script
+
+With `installer: true` (app mode, public repository), each release attaches
+`install.sh`, so users install with nothing but `curl`, `tar` and a shell:
+
+```sh
+curl -fsSL https://github.com/you/tool/releases/latest/download/install.sh | sh
+```
+
+Nothing to set up: the script is [tools/install.sh](tools/install.sh) with
+your repository, command and version written in by `release.mjs installer`.
+GitHub's `latest/download/` serves the newest release's copy, which installs
+that release; `sh install.sh 1.2.3` installs another.
+
+It downloads the tarball for the machine it runs on (x86_64 or aarch64, Linux
+or macOS) and the release's `SHA256SUMS`, and refuses a tarball whose digest
+does not match before unpacking it. When the GitHub CLI is installed and
+signed in, it also runs `gh attestation verify` on the tarball, pinned to your
+repository and to this repository's release workflow as the signer, on a
+GitHub-hosted runner, and refuses one that fails; without gh it says the check
+was skipped, and `<BIN>_REQUIRE_ATTESTATION=1` makes that a refusal. With
+`check-version` on, it runs `<bin> --version` before installing.
+
+The tarball goes whole into `~/.<bin>` (`--dir`, or `<BIN>_INSTALL`), so files
+beside `bin/` stay beside it, and a receipt there marks the directory as the
+script's: it refuses to replace or remove a directory without one. It puts
+`~/.<bin>/bin` on `PATH` in the startup file of the user's shell, between
+`# >>> <bin> >>>` markers (`--no-modify-path` prints the line instead).
+Running it again upgrades in place; `--uninstall` removes the directory and
+the line. `<BIN>` is the command upper-cased, with anything but letters and
+digits as `_` (`my-tool` reads `MY_TOOL_INSTALL`). `sh install.sh --help`
+lists every option.
+
+Every release run installs the runner's own tarball with the script, from the
+release's files on disk, so a pull request that breaks it fails.
+
 ## Private repositories
 
 A private repository can release to GitHub and npm, without attestations or
-npm provenance, which GitHub offers only to public repositories. Homebrew and
-the AUR are refused, because their users download the release tarballs signed
-out. Publishing a package to npm makes whatever it ships public, whatever the
+npm provenance, which GitHub offers only to public repositories. Homebrew,
+the AUR and the install script are refused, because their users download the
+release tarballs signed out. Publishing a package to npm makes whatever it ships public, whatever the
 repository's visibility.
 
 ## Hooks
@@ -496,6 +538,7 @@ Everything is optional except where noted.
 | `stage` | | Shell that adds files beside the binary in `$STAGE`. |
 | `smoke` | | Shell run against `$BIN`, an installed copy. |
 | `check-version` | `true` | Require `$BIN --version` to print the version. |
+| `installer` | `false` | In app mode, attach `install.sh`, a `curl \| sh` installer for the release ([Install script](#install-script)). |
 | `summary` | package.json `description` | One line, for Homebrew and the AUR. |
 | `homepage` | package.json `homepage`, then the repository | |
 | `license` | package.json `license` | An SPDX identifier. |
@@ -747,7 +790,8 @@ refuses the uploads.
 ## Maintaining this repository
 
 - `tools/release.mjs` holds the packaging: the target table, the npm packages
-  and launcher, the Homebrew formula and the AUR files; `tools/changelog-gen.mjs`
+  and launcher, the Homebrew formula, the AUR files and the install script
+  (whose template is `tools/install.sh`); `tools/changelog-gen.mjs`
   is the release-notes generator, whose `--check-subject` is the PR-title
   rule; `tools/pr-delta.cjs` splices a block into a PR description. `node --test 'tools/*.test.mjs'` runs their tests.
 - CI runs those tests, actionlint over the workflows, and the release workflow

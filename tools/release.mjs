@@ -12,6 +12,7 @@
  *   release.mjs library <out> <version>
  *   release.mjs formula --name --bin --version --tag --repo --summary --homepage --license --sums
  *   release.mjs aur <dir> --package --bin --version --tag --repo --summary --homepage --license --sums [--maintainer]
+ *   release.mjs installer --bin --version --repo --signer [--check-version]
  *   release.mjs release-please <config> <manifest> <path> [<version>]
  */
 import { spawnSync } from "node:child_process"
@@ -662,6 +663,50 @@ export const aur = (dir, flags) => {
   return { pkgbuild, srcinfo }
 }
 
+// --- install script ---------------------------------------------------------------
+
+/**
+ * The prefix of the environment variables the install script reads for a
+ * command: `my-tool` -> `MY_TOOL` (MY_TOOL_INSTALL, MY_TOOL_DOWNLOAD_URL, ...).
+ */
+export const installerEnv = (bin) => bin.toUpperCase().replace(/[^A-Z0-9]/g, "_")
+
+/**
+ * `install.sh` for a release: tools/install.sh with the repository, command,
+ * version, attestation signer and version check filled in. Every value lands
+ * inside single quotes or a URL in the script, so each is held to characters
+ * that need no quoting there.
+ */
+export const installer = (flags) => {
+  need(flags, "bin", "version", "repo", "signer")
+  if (!/^[A-Za-z][A-Za-z0-9_.-]*$/.test(flags.bin)) {
+    fail(`"${flags.bin}" is not a command name the install script can take`)
+  }
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(flags.repo)) {
+    fail(`"${flags.repo}" is not an owner/repository`)
+  }
+  if (!/^[0-9][0-9A-Za-z.+-]*$/.test(flags.version) || flags.version.includes("..")) {
+    fail(`"${flags.version}" is not a release version`)
+  }
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/.test(flags.signer)) {
+    fail(`"${flags.signer}" is not a workflow path (owner/repo/.github/workflows/<file>)`)
+  }
+  const check = flags["check-version"] ?? "true"
+  if (check !== "true" && check !== "false") {
+    fail(`--check-version is true or false, not "${check}"`)
+  }
+  const values = {
+    BIN: flags.bin,
+    REPO: flags.repo,
+    VERSION: flags.version,
+    SIGNER: flags.signer,
+    CHECK_VERSION: check,
+    ENV: installerEnv(flags.bin),
+  }
+  const template = fs.readFileSync(new URL("./install.sh", import.meta.url), "utf8")
+  return template.replace(/@([A-Z_]+)@/g, (match, key) => values[key] ?? fail(`tools/install.sh names ${match}, which nothing fills`))
+}
+
 // --- release-please ------------------------------------------------------------
 
 /**
@@ -712,6 +757,7 @@ const USAGE = `usage: release.mjs rows <targets-json>
        release.mjs library <out> <version>
        release.mjs formula --name N --bin B --version V --tag T --repo O/R --summary S --sums FILE [--homepage U] [--license L]
        release.mjs aur <dir> --package P --bin B --version V --tag T --repo O/R --summary S --sums FILE [--homepage U] [--license L] [--maintainer M]
+       release.mjs installer --bin B --version V --repo O/R --signer O/R/.github/workflows/F [--check-version true|false]
        release.mjs release-please <config> <manifest> <path> [<version>]`
 
 const cli = (argv) => {
@@ -744,6 +790,9 @@ const cli = (argv) => {
     case "aur":
       if (rest.length !== 1) break
       return aur(rest[0], flags).pkgbuild.trimEnd()
+    case "installer":
+      if (rest.length !== 0) break
+      return installer(flags).trimEnd()
     case "release-please":
       if (rest.length < 3 || rest.length > 4) break
       return releasePleaseCheck(readJson(rest[0]), readJson(rest[1]), rest[2], rest[3])

@@ -55,6 +55,7 @@ jobs:
       homebrew-tap: amritk/homebrew-tap
       aur-package: amritk-workflows-hello-bin
       wasm: true
+      installer: true
 
   library-dry-run:
     uses: ./.github/workflows/release.yml
