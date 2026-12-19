@@ -1,7 +1,8 @@
 # Release a package from a `v*` tag, in one of two modes.
 #
 #   app      build a native program on one runner per target, smoke-test every
-#            binary, attach the tarballs to a GitHub release with SHA256SUMS and
+#            binary (a Windows one, cross-linked on Linux, on a Windows
+#            runner), attach the tarballs (Windows' zip) to a GitHub release with SHA256SUMS and
 #            signed build provenance, and publish it through the channels the
 #            caller turns on: npm, a Homebrew tap, the AUR. With `wasm`, it
 #            also links the program as one `wasm32-wasi` module, runs it
@@ -96,7 +97,7 @@ on:
         type: string
         default: ""
       targets:
-        description: JSON array of targets to build.
+        description: "JSON array of targets to build: any of `x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, `x86_64-darwin` and `x86_64-windows` (cross-linked on Linux, so it needs a nish that links `--target x86_64-w64-windows-gnu`)."
         type: string
         default: '["x86_64-linux", "aarch64-linux", "aarch64-darwin", "x86_64-darwin"]'
       include:
@@ -214,6 +215,7 @@ jobs:
       check-version: ${{ steps.plan.outputs.check-version }}
       nish-version: ${{ steps.plan.outputs.nish-version }}
       rows: ${{ steps.plan.outputs.rows }}
+      cross-rows: ${{ steps.plan.outputs.cross-rows }}
       assets: ${{ steps.plan.outputs.assets }}
       summary: ${{ steps.plan.outputs.summary }}
       homepage: ${{ steps.plan.outputs.homepage }}
@@ -405,6 +407,9 @@ jobs:
             echo "check-version=$check"
             echo "nish-version=${nish:-}"
             echo "rows=$rows"
+            # The targets linked on another platform, which the verify job
+            # runs on their own.
+            echo "cross-rows=$(printf '%s' "$rows" | jq -c '[.[] | select(.cross != "")]')"
             echo "assets=$(printf '%s' "$rows" | jq -r '[.[].asset] | join(" ")')"
             echo "summary=$summary"
             echo "homepage=${HOMEPAGE:-$(pkg .homepage)}"
@@ -412,7 +417,9 @@ jobs:
             echo "private=$private"
           } >> "$GITHUB_OUTPUT"
           echo "$MODE $bin $version, publish $publish"
-          if [ "$MODE" = "app" ]; then printf '%s' "$rows" | jq -r '.[] | "\(.asset) on \(.runner)"'; fi
+          if [ "$MODE" = "app" ]; then
+            printf '%s' "$rows" | jq -r '.[] | "\(.asset) on \(.runner)" + (if .cross != "" then ", linked for \(.cross) and run on \(.test)" else "" end)'
+          fi
           if [ "$WASM" = "true" ]; then echo "wasm32-wasi on ubuntu-24.04"; fi
 
   # The caller's own checks, once, before anything is built or packed. Holds
@@ -482,6 +489,10 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       CHECK_VERSION: ${{ needs.plan.outputs.check-version }}
       REPO: ${{ github.workspace }}/repo/${{ inputs.directory }}
+      # The triple a cross-linked target is linked for, and the binary's
+      # suffix (`.exe` on Windows); both empty for a native target.
+      CROSS_TARGET: ${{ matrix.target.cross }}
+      EXE: ${{ matrix.target.exe }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -499,7 +510,7 @@ jobs:
         with:
           node-version: ${{ inputs.node-version }}
 
-      - name: The runner is the platform the target names
+      - name: The runner is the platform the target is built on
         env:
           WANT_HOST: ${{ matrix.target.host }}
         run: |
@@ -514,6 +525,17 @@ jobs:
         uses: ./_workflows/actions/setup-nish
         with:
           version: ${{ needs.plan.outputs.nish-version }}
+
+      # The libraries a cross-linked target links against: mingw-w64's
+      # Windows headers and import libraries for x86_64-windows.
+      - name: Cross toolchain
+        if: matrix.target.apt != ''
+        env:
+          APT: ${{ matrix.target.apt }}
+        run: |
+          sudo apt-get update -qq
+          # shellcheck disable=SC2086 # APT is a list of packages
+          sudo apt-get install -y -qq $APT
 
       - name: Setup hook
         if: inputs.setup != ''
@@ -532,20 +554,34 @@ jobs:
           stage="$RUNNER_TEMP/release/$name"
           scratch="$RUNNER_TEMP/link"
           mkdir -p "$stage/bin" "$scratch" "$RUNNER_TEMP/out"
-          export OUT="$scratch/$BIN"
+          export OUT="$scratch/$BIN$EXE"
           if [ -n "$BUILD" ]; then
             bash -euo pipefail -c "$BUILD"
           elif [ "$LANGUAGE" = "nish" ]; then
+            target=()
+            if [ -n "$CROSS_TARGET" ]; then target=(--target "$CROSS_TARGET"); fi
             # --link leaves IR and per-module files beside its output, so it
             # links in a scratch directory and only the binary is staged.
             # shellcheck disable=SC2086 # LINK_FLAGS is a list of flags
-            nish "$ENTRY" --link "$OUT" $LINK_FLAGS
+            nish "$ENTRY" ${target[@]+"${target[@]}"} --link "$OUT" $LINK_FLAGS
           else
             echo "::error::language is none, so the build input has to say how to build"
             exit 1
           fi
           test -x "$OUT" || { echo "::error::the build wrote no executable at \$OUT ($OUT)"; exit 1; }
-          cp "$OUT" "$stage/bin/$BIN"
+          if [ -n "$CROSS_TARGET" ]; then
+            # A Windows executable starts with MZ; a build hook that ignored
+            # CROSS_TARGET wrote one for this runner instead.
+            case "$ASSET" in
+              *-windows)
+                if [ "$(head -c 2 "$OUT")" != MZ ]; then
+                  echo "::error::\$OUT ($OUT) is not a Windows executable; link it for \$CROSS_TARGET ($CROSS_TARGET)"
+                  exit 1
+                fi
+                ;;
+            esac
+          fi
+          cp "$OUT" "$stage/bin/$BIN$EXE"
           for f in $INCLUDE; do
             if [ -e "$f" ]; then cp -R "$f" "$stage/"; fi
           done
@@ -558,19 +594,30 @@ jobs:
           STAGE: ${{ steps.build.outputs.stage }}
         run: ${{ inputs.stage }}
 
-      - name: Tarball
+      - name: Archive
         id: tarball
         env:
           NAME: ${{ steps.build.outputs.name }}
+          KIND: ${{ matrix.target.archive }}
         run: |
-          tarball="$RUNNER_TEMP/out/$NAME.tar.gz"
-          tar -czf "$tarball" -C "$RUNNER_TEMP/release" "$NAME"
+          archive="$RUNNER_TEMP/out/$NAME.$KIND"
           mkdir -p "$RUNNER_TEMP/unpack" "$RUNNER_TEMP/smoke"
-          tar -xzf "$tarball" -C "$RUNNER_TEMP/unpack"
-          echo "bin=$RUNNER_TEMP/unpack/$NAME/bin/$BIN" >> "$GITHUB_OUTPUT"
-          tar -tzvf "$tarball"
+          if [ "$KIND" = zip ]; then
+            (cd "$RUNNER_TEMP/release" && zip -qr -X "$archive" "$NAME")
+            unzip -q "$archive" -d "$RUNNER_TEMP/unpack"
+            unzip -l "$archive"
+          else
+            tar -czf "$archive" -C "$RUNNER_TEMP/release" "$NAME"
+            tar -xzf "$archive" -C "$RUNNER_TEMP/unpack"
+            tar -tzvf "$archive"
+          fi
+          cmp "$RUNNER_TEMP/release/$NAME/bin/$BIN$EXE" "$RUNNER_TEMP/unpack/$NAME/bin/$BIN$EXE"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "bin=$RUNNER_TEMP/unpack/$NAME/bin/$BIN$EXE" >> "$GITHUB_OUTPUT"
 
+      # A cross-linked binary runs in the verify job instead, on its platform.
       - name: The unpacked binary runs
+        if: matrix.target.cross == ''
         env:
           UNPACKED: ${{ steps.tarball.outputs.bin }}
         run: |
@@ -584,7 +631,7 @@ jobs:
           fi
 
       - name: Smoke the unpacked binary
-        if: inputs.smoke != ''
+        if: inputs.smoke != '' && matrix.target.cross == ''
         working-directory: ${{ runner.temp }}/smoke
         env:
           BIN: ${{ steps.tarball.outputs.bin }}
@@ -600,14 +647,20 @@ jobs:
           name="$(node -p "require('./package.json').name")"
           node "$WORKFLOWS/tools/release.mjs" platform "$STAGE" "$ASSET" "$VERSION" "$name" > /dev/null
           platform="$(npm pack "$STAGE" --pack-destination "$RUNNER_TEMP/out" --ignore-scripts --json | jq -r '.[0].filename')"
-          # The launcher package is packed here only to install it below; the
-          # release job packs the one it publishes.
+          # The launcher package is packed here only to install it below (or,
+          # for a cross-linked target, in the verify job); the release job
+          # packs the one it publishes.
           # shellcheck disable=SC2086 # ASSETS is a list
           main="$(node "$WORKFLOWS/tools/release.mjs" main "$RUNNER_TEMP/try" "$BIN" "$VERSION" $ASSETS)"
+          echo "platform=$RUNNER_TEMP/out/$platform" >> "$GITHUB_OUTPUT"
+          echo "main=$main" >> "$GITHUB_OUTPUT"
+          if [ -n "$CROSS_TARGET" ]; then
+            echo "$name-$ASSET is installed and run in verify ($ASSET)"
+            exit 0
+          fi
           project="$RUNNER_TEMP/npm-install"
           mkdir -p "$project"
           (cd "$project" && npm init -y > /dev/null && npm install --no-audit --no-fund "$RUNNER_TEMP/out/$platform" "$main")
-          echo "platform=$RUNNER_TEMP/out/$platform" >> "$GITHUB_OUTPUT"
           echo "bin=$project/node_modules/.bin/$BIN" >> "$GITHUB_OUTPUT"
           # The main package's postinstall replaces the launcher with a sh
           # script that execs this target's binary where it lies.
@@ -627,7 +680,7 @@ jobs:
           fi
 
       - name: Smoke the npm-installed command
-        if: needs.plan.outputs.npm == 'true' && inputs.smoke != ''
+        if: needs.plan.outputs.npm == 'true' && inputs.smoke != '' && matrix.target.cross == ''
         working-directory: ${{ runner.temp }}/smoke
         env:
           BIN: ${{ steps.npm.outputs.bin }}
@@ -637,10 +690,159 @@ jobs:
         with:
           name: release-${{ matrix.target.asset }}
           path: |
-            ${{ runner.temp }}/out/${{ steps.build.outputs.name }}.tar.gz
+            ${{ steps.tarball.outputs.archive }}
             ${{ steps.npm.outputs.platform }}
           if-no-files-found: error
           retention-days: 3
+
+      # The launcher package the verify job installs beside the platform's:
+      # packing it there would need npm and tar on Windows. Not a release-*
+      # artifact, so the release job never gathers it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.target.cross != '' && needs.plan.outputs.npm == 'true'
+        with:
+          name: verify-${{ matrix.target.asset }}
+          path: ${{ steps.npm.outputs.main }}
+          if-no-files-found: error
+          retention-days: 1
+
+  # A cross-linked target's binary on a runner of its own platform: unpacked
+  # from the release file, run, smoke-tested and installed from its npm
+  # packages, as build does for a native target. Holds no secret.
+  verify:
+    name: verify (${{ matrix.target.asset }})
+    if: needs.plan.outputs.mode == 'app' && needs.plan.outputs.cross-rows != '[]'
+    needs: [plan, build]
+    runs-on: ${{ matrix.target.test }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.cross-rows) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: repo/${{ inputs.directory }}
+    env:
+      ASSET: ${{ matrix.target.asset }}
+      BIN: ${{ needs.plan.outputs.bin }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      CHECK_VERSION: ${{ needs.plan.outputs.check-version }}
+      REPO: ${{ github.workspace }}/repo/${{ inputs.directory }}
+      EXE: ${{ matrix.target.exe }}
+    steps:
+      # The smoke hook may read the repository, as on a native target.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ matrix.target.asset }}
+          path: ${{ runner.temp }}/dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.plan.outputs.npm == 'true'
+        with:
+          name: verify-${{ matrix.target.asset }}
+          path: ${{ runner.temp }}/try
+
+      # RUNNER_TEMP is a Windows path (D:\a\_temp) on Windows; the steps below
+      # use WORK, the same directory as bash spells it (/d/a/_temp).
+      - name: Where the files are
+        working-directory: .
+        run: |
+          if command -v cygpath > /dev/null 2>&1; then
+            echo "WORK=$(cygpath -u "$RUNNER_TEMP")" >> "$GITHUB_ENV"
+          else
+            echo "WORK=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          fi
+
+      - name: Unpack
+        id: unpack
+        env:
+          KIND: ${{ matrix.target.archive }}
+        run: |
+          name="$BIN-$VERSION-$ASSET"
+          file="$WORK/dist/$name.$KIND"
+          test -s "$file" || { echo "::error::build attached no $name.$KIND"; exit 1; }
+          mkdir -p "$WORK/unpack" "$WORK/smoke"
+          if [ "$KIND" = zip ]; then
+            # As a user would, with what Windows has: PowerShell's Expand-Archive.
+            # shellcheck disable=SC2016 # PowerShell reads $env:, not bash
+            ARCHIVE_FILE="$(cygpath -w "$file")" DEST="$(cygpath -w "$WORK/unpack")" pwsh -NoProfile -NonInteractive -Command \
+              'Expand-Archive -LiteralPath $env:ARCHIVE_FILE -DestinationPath $env:DEST'
+          else
+            tar -xzf "$file" -C "$WORK/unpack"
+          fi
+          bin="$WORK/unpack/$name/bin/$BIN$EXE"
+          test -f "$bin" || { echo "::error::$name.$KIND holds no bin/$BIN$EXE"; exit 1; }
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+
+      - name: The unpacked binary runs
+        env:
+          UNPACKED: ${{ steps.unpack.outputs.bin }}
+        run: |
+          out="$("$UNPACKED" --version)"
+          echo "$out"
+          if [ "$CHECK_VERSION" = "true" ]; then
+            case "$out" in
+              *"$VERSION"*) ;;
+              *) echo "::error::$BIN --version printed \"$out\", which does not name $VERSION"; exit 1 ;;
+            esac
+          fi
+
+      - name: Smoke the unpacked binary
+        if: inputs.smoke != ''
+        working-directory: ${{ runner.temp }}/smoke
+        env:
+          BIN: ${{ steps.unpack.outputs.bin }}
+        run: ${{ inputs.smoke }}
+
+      - name: npm install
+        id: npm
+        if: needs.plan.outputs.npm == 'true'
+        run: |
+          name="$(node -p "require('./package.json').name")"
+          shopt -s nullglob
+          platform=("$WORK"/dist/*.tgz)
+          main=("$WORK"/try/*.tgz)
+          if [ "${#platform[@]}" != 1 ] || [ "${#main[@]}" != 1 ]; then
+            echo "::error::expected one platform package and one launcher package, found ${platform[*]} and ${main[*]}"
+            exit 1
+          fi
+          project="$WORK/npm-install"
+          mkdir -p "$project"
+          (cd "$project" && npm init -y > /dev/null && npm install --no-audit --no-fund "${platform[0]}" "${main[0]}")
+          echo "bin=$project/node_modules/.bin/$BIN" >> "$GITHUB_OUTPUT"
+          # npm runs a command on Windows through its shims, which start node
+          # on the launcher; the postinstall script leaves it in place there.
+          command="$project/node_modules/$name/bin/$BIN.mjs"
+          if [ "$(head -n 1 "$command")" != "#!/usr/bin/env node" ]; then
+            echo "::error::the postinstall script replaced the launcher of $BIN"
+            exit 1
+          fi
+          out="$("$project/node_modules/.bin/$BIN" --version)"
+          echo "$out"
+          if [ "$CHECK_VERSION" = "true" ]; then
+            case "$out" in
+              *"$VERSION"*) ;;
+              *) echo "::error::the npm-installed $BIN --version printed \"$out\""; exit 1 ;;
+            esac
+          fi
+
+      - name: Smoke the npm-installed command
+        if: needs.plan.outputs.npm == 'true' && inputs.smoke != ''
+        working-directory: ${{ runner.temp }}/smoke
+        env:
+          BIN: ${{ steps.npm.outputs.bin }}
+        run: ${{ inputs.smoke }}
 
   # With `wasm`: the program as one wasm32-wasi module, linked on Linux and
   # checked as a native binary is, run under node's WASI through the command
@@ -808,8 +1010,10 @@ jobs:
     if: >-
       !cancelled() && needs.plan.result == 'success' && needs.check.result == 'success'
       && (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.plan.outputs.mode == 'library'))
+      && (needs.verify.result == 'success'
+        || (needs.verify.result == 'skipped' && (needs.plan.outputs.mode == 'library' || needs.plan.outputs.cross-rows == '[]')))
       && (needs.wasm.result == 'success' || (needs.wasm.result == 'skipped' && needs.plan.outputs.wasm != 'true'))
-    needs: [plan, check, build, wasm]
+    needs: [plan, check, build, verify, wasm]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -855,13 +1059,13 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/dist
 
-      - name: Every target's tarball is here
+      - name: Every target's archive is here
         if: needs.plan.outputs.mode == 'app'
         env:
-          ASSETS: ${{ needs.plan.outputs.assets }}
+          ROWS: ${{ needs.plan.outputs.rows }}
         run: |
-          for asset in $ASSETS; do
-            test -s "$DIST/$BIN-$VERSION-$asset.tar.gz" || { echo "::error::no tarball for $asset"; exit 1; }
+          for file in $(printf '%s' "$ROWS" | jq -r '.[] | "\(.asset).\(.archive)"'); do
+            test -s "$DIST/$BIN-$VERSION-$file" || { echo "::error::no $BIN-$VERSION-$file"; exit 1; }
           done
           if [ "$WASM" = "true" ]; then
             test -s "$DIST/$BIN-$VERSION-wasm32-wasi.wasm" || { echo "::error::no wasm32-wasi module"; exit 1; }
@@ -900,7 +1104,7 @@ jobs:
         working-directory: ${{ runner.temp }}/dist
         run: |
           shopt -s nullglob
-          files=(*.tar.gz *.tgz *.wasm)
+          files=(*.tar.gz *.zip *.tgz *.wasm)
           if [ -f install.sh ]; then files+=(install.sh); fi
           sha256sum -- "${files[@]}" > SHA256SUMS
           cat SHA256SUMS

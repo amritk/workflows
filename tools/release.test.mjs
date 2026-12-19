@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url"
 import {
   TARGETS,
   WASM_ASSET,
+  archiveName,
   aur,
   formula,
   formulaClass,
@@ -32,10 +33,10 @@ const temp = () => fs.mkdtempSync(path.join(os.tmpdir(), "release-test-"))
 
 const digest = (char) => char.repeat(64)
 
-/** A SHA256SUMS listing a tarball for each of `assets`, digests `a`, `b`, ... */
+/** A SHA256SUMS listing the archive of each of `assets`, digests `a`, `b`, ... */
 const sumsFile = (assets, { bin = "tool", version = "1.2.3" } = {}) => {
   const file = path.join(temp(), "SHA256SUMS")
-  const lines = assets.map((asset, i) => `${digest("abcdef"[i])}  ${tarballName(bin, version, asset)}`)
+  const lines = assets.map((asset, i) => `${digest("abcdef"[i])}  ${archiveName(bin, version, asset)}`)
   fs.writeFileSync(file, `${lines.join("\n")}\n${digest("9")}  tool-1.2.3.tgz\n`)
   return file
 }
@@ -54,8 +55,47 @@ const channelFlags = (sums) => ({
 describe("rows", () => {
   it("gives each target its runner and npm platform", () => {
     assert.deepEqual(rows('["aarch64-darwin"]'), [
-      { asset: "aarch64-darwin", runner: "macos-15", host: "Darwin-arm64", os: "darwin", cpu: "arm64" },
+      {
+        asset: "aarch64-darwin",
+        runner: "macos-15",
+        host: "Darwin-arm64",
+        os: "darwin",
+        cpu: "arm64",
+        cross: "",
+        apt: "",
+        test: "macos-15",
+        exe: "",
+        archive: "tar.gz",
+      },
     ])
+  })
+
+  it("cross-links Windows on Linux and tests it on Windows", () => {
+    assert.deepEqual(rows('["x86_64-windows"]'), [
+      {
+        asset: "x86_64-windows",
+        runner: "ubuntu-24.04",
+        host: "Linux-x86_64",
+        os: "win32",
+        cpu: "x64",
+        cross: "x86_64-w64-windows-gnu",
+        apt: "gcc-mingw-w64-x86-64",
+        test: "windows-2025",
+        exe: ".exe",
+        archive: "zip",
+      },
+    ])
+  })
+
+  it("gives every target a runner, a host and npm's spelling of its platform", () => {
+    for (const [asset, t] of Object.entries(TARGETS)) {
+      assert.match(t.runner, /^(ubuntu|macos|windows)-/, asset)
+      assert.match(t.host, /^(Linux|Darwin)-/, asset)
+      assert.ok(["linux", "darwin", "win32"].includes(t.os), asset)
+      assert.ok(["x64", "arm64"].includes(t.cpu), asset)
+      // A target built on another platform is run on its own.
+      assert.equal(t.cross === undefined, t.test === undefined, asset)
+    }
   })
 
   it("drops a repeated target", () => {
@@ -79,6 +119,14 @@ describe("parseSums", () => {
       ["one.tar.gz", digest("a")],
       ["two.tgz", digest("b")],
     ])
+  })
+})
+
+describe("archiveName", () => {
+  it("is a tarball, but a zip on Windows", () => {
+    assert.equal(archiveName("tool", "1.2.3", "x86_64-linux"), "tool-1.2.3-x86_64-linux.tar.gz")
+    assert.equal(archiveName("tool", "1.2.3", "aarch64-darwin"), tarballName("tool", "1.2.3", "aarch64-darwin"))
+    assert.equal(archiveName("tool", "1.2.3", "x86_64-windows"), "tool-1.2.3-x86_64-windows.zip")
   })
 })
 
@@ -123,6 +171,13 @@ describe("formula", () => {
   it("refuses sums that list no tarball for this version", () => {
     assert.throws(() => formula({ ...channelFlags(sumsFile(["x86_64-linux"])), version: "9.9.9" }), /lists no tool tarball for 9.9.9/)
   })
+
+  it("leaves Windows out, which Homebrew does not run on", () => {
+    const rb = formula(channelFlags(sumsFile(["x86_64-windows", "x86_64-linux"])))
+    assert.doesNotMatch(rb, /windows/)
+    assert.match(rb, /on_linux do\n {4}on_intel do\n {6}url ".*tool-1.2.3-x86_64-linux.tar.gz"\n {6}sha256 "b{64}"/)
+    assert.throws(() => formula(channelFlags(sumsFile(["x86_64-windows"]))), /lists no tool tarball for 1.2.3/)
+  })
 })
 
 describe("aur", () => {
@@ -161,6 +216,7 @@ describe("aur", () => {
 
   it("refuses a release with no Linux tarball", () => {
     assert.throws(() => aur(temp(), { ...channelFlags(sumsFile(["aarch64-darwin"])), package: "tool-bin" }), /no Linux tool tarball/)
+    assert.throws(() => aur(temp(), { ...channelFlags(sumsFile(["x86_64-windows"])), package: "tool-bin" }), /no Linux tool tarball/)
   })
 })
 
@@ -175,6 +231,10 @@ describe("npm", () => {
     const mac = temp()
     fs.mkdirSync(path.join(mac, "bin"))
     assert.equal(platformPackage(mac, "aarch64-darwin", "1.2.3", "tool").libc, undefined)
+    const win = temp()
+    fs.mkdirSync(path.join(win, "bin"))
+    const windows = platformPackage(win, "x86_64-windows", "1.2.3", "tool")
+    assert.deepEqual([windows.os, windows.cpu, windows.libc], [["win32"], ["x64"], undefined])
     assert.deepEqual(manifest.files.sort(), [".data", "bin"])
     assert.equal(manifest.bin, undefined)
   })
@@ -259,6 +319,41 @@ describe("npm", () => {
     const run = onMusl(path.join(path.dirname(forced.command), "tool-postinstall.mjs"))
     assert.equal(run.status, 0, run.stderr)
     assert.match(fs.readFileSync(forced.command, "utf8"), /^#!\/usr\/bin\/env node/)
+  })
+
+  // node_modules with the Windows platform package, and the launcher and
+  // install script run as node runs them on Windows (process.platform win32).
+  // bin/tool.exe is a sh script, which runs here as an .exe runs there.
+  it("runs bin/<bin>.exe on Windows, and the install script leaves the launcher", () => {
+    if (process.platform === "win32") return
+    const modules = path.join(temp(), "node_modules")
+    const main = path.join(modules, "tool", "bin")
+    const platform = path.join(modules, "tool-x86_64-windows")
+    fs.mkdirSync(main, { recursive: true })
+    fs.mkdirSync(path.join(platform, "bin"), { recursive: true })
+    fs.writeFileSync(path.join(platform, "package.json"), JSON.stringify({ name: "tool-x86_64-windows" }))
+    fs.writeFileSync(path.join(platform, "bin", "tool.exe"), binary, { mode: 0o755 })
+    fs.writeFileSync(path.join(platform, "bin", "data.txt"), "beside\n")
+    const command = path.join(main, "tool.mjs")
+    fs.writeFileSync(command, launcher("tool", "tool"), { mode: 0o755 })
+    fs.writeFileSync(path.join(main, "tool-postinstall.mjs"), postinstall("tool", "tool"))
+    const preload = path.join(temp(), "win32.mjs")
+    fs.writeFileSync(
+      preload,
+      'Object.defineProperty(process, "platform", { value: "win32" })\nObject.defineProperty(process, "arch", { value: "x64" })\n'
+    )
+    const onWindows = (file, args = []) =>
+      spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, file, ...args], { encoding: "utf8" })
+    const run = onWindows(path.join(main, "tool-postinstall.mjs"))
+    assert.equal(run.status, 0, run.stderr)
+    assert.match(fs.readFileSync(command, "utf8"), /^#!\/usr\/bin\/env node/)
+    const ran = onWindows(command, ["a b"])
+    assert.equal(ran.stdout, "beside\na b\n", ran.stderr)
+    assert.equal(ran.status, 4)
+    fs.rmSync(path.join(platform, "bin", "tool.exe"))
+    const missing = onWindows(command)
+    assert.equal(missing.status, 2)
+    assert.match(missing.stderr, /tool-x86_64-windows is not installed/)
   })
 
   it("keeps the launcher when no platform package is installed", () => {

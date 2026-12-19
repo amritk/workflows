@@ -1,7 +1,8 @@
 # Tests this repository: the packaging tools' unit tests, actionlint over the
 # workflows, and the release workflow itself, run end to end on test/hello as
-# an app on every target (and as a wasm32-wasi module) with every channel
-# turned on, as a library, and as a
+# an app on every Unix target (and as a wasm32-wasi module) with every channel
+# turned on, as an app on x86_64-windows beside x86_64-linux, as a library,
+# and as a
 # library versioned by release-please (its config checked). Off a tag that
 # run builds, smoke-tests and packs everything and publishes nothing, and
 # this workflow never runs on a tag, so it cannot publish test/hello.
@@ -57,6 +58,26 @@ jobs:
       wasm: true
       installer: true
 
+  # x86_64-windows, cross-linked on Linux and run on Windows, beside the Linux
+  # target the install script and the formula need. test/hello pins a nish
+  # (0.39.0) that predates linking Windows, so this run names one that does.
+  windows-dry-run:
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    with:
+      bin: hello
+      directory: test/hello
+      nish-version: 0.71.0
+      targets: '["x86_64-linux", "x86_64-windows"]'
+      smoke: '"$BIN" | grep -qx "hello 0.1.0"'
+      npm: true
+      homebrew-tap: amritk/homebrew-tap
+      aur-package: amritk-workflows-hello-bin
+      installer: true
+
   library-dry-run:
     uses: ./.github/workflows/release.yml
     permissions:
@@ -88,7 +109,7 @@ jobs:
   ci-gate:
     name: ci-gate
     if: always()
-    needs: [tools, actionlint, app-dry-run, library-dry-run, release-please-dry-run]
+    needs: [tools, actionlint, app-dry-run, windows-dry-run, library-dry-run, release-please-dry-run]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
