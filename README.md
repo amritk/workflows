@@ -7,9 +7,10 @@ code in your repository and no long-lived credentials where it can avoid them.
 It has two modes:
 
 - **`app`** builds a native program on x86_64 and ARM64 Linux and macOS (one
-  runner each), smoke-tests every binary, and ships it as:
-  - a **GitHub release**: one tarball per target, `SHA256SUMS`, and signed
-    build provenance for every file;
+  runner each), and on request x86_64 Windows ([Windows](#windows)),
+  smoke-tests every binary, and ships it as:
+  - a **GitHub release**: one tarball per target (a zip for Windows),
+    `SHA256SUMS`, and signed build provenance for every file;
   - **npm**: `npm install -g <package>` installs the binary for the machine
     (one package per target plus a launcher);
   - **Homebrew**: a formula in your tap, for macOS and Linux;
@@ -119,6 +120,7 @@ version, and a package.json if it publishes to npm.
 | `plan` | Linux | read the repository; request an OIDC token | no | none |
 | `check` | Linux | read the repository | `test` | none |
 | `build` | one runner per target | read the repository | `setup`, `build`, `stage`, `smoke` | none |
+| `verify` | Windows, with `x86_64-windows` | read the repository | `smoke` | none |
 | `wasm` | Linux, with `wasm` | read the repository | `setup`, `wasm-build`, `smoke` | none |
 | `release` | Linux | write releases; sign attestations | no | none |
 | `npm` | Linux, environment `npm` | request an OIDC token | no | `NPM_TOKEN`, first publish only |
@@ -137,7 +139,11 @@ version, and a package.json if it publishes to npm.
    `<bin> --version`, and runs `smoke`. With npm on, it also packs the platform
    package and the launcher package, installs both into an empty project,
    checks the installed command execs the binary directly, and runs the
-   version check and `smoke` again through it.
+   version check and `smoke` again through it. A cross-linked target
+   (`x86_64-windows`) is linked and packed here and run in **verify**.
+   **verify**, on a runner of the cross-linked target's own platform, unpacks
+   its zip as a user would, checks `<bin> --version`, runs `smoke`, installs
+   its npm packages and runs both again through the installed command.
 4. **wasm** (app mode with `wasm`), on Linux: installs Nish with the WASI
    sysroot, runs `setup`, links the `wasm32-wasi` module (or runs
    `wasm-build`), and checks `<bin> --version` and runs `smoke` through the
@@ -336,8 +342,9 @@ node in between: 1 to 2 ms a run, where the launcher adds a node start, about
 The binary's path is fixed when the package installs. If `node_modules` is
 moved without reinstalling, the command says so and exits 2, and
 `npm rebuild <name>` points it at the binary again. When install scripts do
-not run (`--ignore-scripts`, pnpm 10 and bun by default, Yarn PnP), on Windows,
-or on musl, the launcher stays, and works at that 30 ms. pnpm 9 runs it, and
+not run (`--ignore-scripts`, pnpm 10 and bun by default, Yarn PnP), on Windows
+(where npm runs every command through node, by its own shims), or on musl,
+the launcher stays, and works at that 30 ms. pnpm 9 runs it, and
 its command runs the binary through the same script.
 
 The launcher runs the platform's binary by its absolute path and passes its
@@ -506,7 +513,10 @@ run only in jobs that hold no secret.
 | `smoke` | on every target (and the wasm build), after unpacking, and again after the npm install | an empty directory | `BIN`: the installed binary, or the wasm package's command; `REPO`; `ASSET`; `VERSION` |
 
 `REPO` is the absolute path of `directory` in the checkout; `ASSET` is the
-target (`x86_64-linux`); `VERSION` is the version being built. On Linux the
+target (`x86_64-linux`); `VERSION` is the version being built. For
+`x86_64-windows`, `setup`, `build` and `stage` also have `CROSS_TARGET`, the
+triple to link for (`x86_64-w64-windows-gnu`, empty on every other target),
+and `OUT` ends in `.exe`; `smoke` runs on Windows, in Git Bash. On Linux the
 build has LLVM 18's `clang`, `lld`, `wasm-ld`, `opt`, `llc` and `llvm-as` on
 `PATH`, and the wasm build also has the WASI sysroot, at `WASI_SYSROOT`; on
 macOS it uses Xcode's `clang`.
@@ -533,7 +543,7 @@ Everything is optional except where noted.
 | `wasm` | `false` | In app mode, also build a `wasm32-wasi` module, attached to the release and, with `npm`, published as `<name>-wasm32-wasi` ([WebAssembly](#webassembly)). |
 | `wasm-build` | | Shell that writes the `wasm32-wasi` module to `$OUT`, instead of the Nish `wasi` link. |
 | `wasm-link-flags` | | Extra flags for `nish <entry> --link <module> --profile wasi`. |
-| `targets` | all four | JSON array from `x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, `x86_64-darwin`. |
+| `targets` | the four Linux and macOS ones | JSON array from `x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, `x86_64-darwin`, `x86_64-windows` ([Windows](#windows)). |
 | `include` | `LICENSE README.md THIRD_PARTY_NOTICES.md` | Files copied beside `bin/` in every tarball; missing ones are skipped. |
 | `stage` | | Shell that adds files beside the binary in `$STAGE`. |
 | `smoke` | | Shell run against `$BIN`, an installed copy. |
@@ -560,7 +570,27 @@ Everything is optional except where noted.
 
 A target's runner: `x86_64-linux` on `ubuntu-24.04`, `aarch64-linux` on
 `ubuntu-24.04-arm`, `aarch64-darwin` on `macos-15`, `x86_64-darwin` on
-`macos-15-intel`.
+`macos-15-intel`; `x86_64-windows` is linked on `ubuntu-24.04` and run on
+`windows-2025`.
+
+## Windows
+
+`x86_64-windows` is not built unless `targets` names it, since it needs a nish
+that links `--target x86_64-w64-windows-gnu` (0.71.0 does) and a program that
+runs on Windows. Nish links it on Linux against mingw-w64, which the build
+installs (`gcc-mingw-w64-x86-64`), so the build job runs on `ubuntu-24.04`
+like `x86_64-linux`; the **verify** job then runs the binary on
+`windows-2025`.
+
+- The release attaches `<bin>-<version>-x86_64-windows.zip`, holding
+  `bin/<bin>.exe` and the `include` files; Explorer and PowerShell's
+  `Expand-Archive` open it with nothing installed. `SHA256SUMS` and the build
+  provenance cover it like every other file.
+- npm gets `<name>-x86_64-windows` (`os: win32`, `cpu: x64`), and the
+  launcher runs its `bin/<bin>.exe`.
+- A `build` hook must link for `$CROSS_TARGET` when it is set: the build
+  refuses an `$OUT` that is not a Windows executable.
+- The install script, Homebrew and the AUR do not install it.
 
 ## Verifying a release
 
@@ -590,6 +620,7 @@ project that installed the package checks its provenance.
 | the build wrote no executable at `$OUT` | With `build`, write the binary to exactly `$OUT`. |
 | the wasm build wrote no module at `$OUT` / is not a WebAssembly module | With `wasm-build`, write the `wasm32-wasi` module to exactly `$OUT`. |
 | wasm builds a program as a wasm32-wasi module, so it needs mode app | Drop `wasm` from a library; a Nish library ships as source. |
+| `$OUT` is not a Windows executable; link it for `$CROSS_TARGET` | A `build` hook ignored `CROSS_TARGET`; pass it to the linker (`nish --target "$CROSS_TARGET"`) ([Windows](#windows)). |
 | this runner is X, but the target is built on Y | GitHub moved a runner label; pin `targets` to the ones that work and report it here. |
 | package.json declares bin / optionalDependencies | Remove them; the release writes both. |
 | the postinstall script left the launcher in place of X | Report it here, with the build job's log: the install script failed to point the command at the binary. |
@@ -796,7 +827,8 @@ refuses the uploads.
   rule; `tools/pr-delta.cjs` splices a block into a PR description. `node --test 'tools/*.test.mjs'` runs their tests.
 - CI runs those tests, actionlint over the workflows, and the release workflow
   itself as a dry run on [`test/hello`](test/hello): once as an app on every
-  target with every channel on, once as a library, and once as a library with
+  Unix target with every channel on, once as an app on `x86_64-windows` and
+  `x86_64-linux` (on nish 0.71.0, which links Windows), once as a library, and once as a library with
   `versioning: release-please`, which checks test/hello's release-please
   config. CI never runs on a tag, so it cannot publish `test/hello`, and never
   calls `release-please.yml`, which would open release PRs here.

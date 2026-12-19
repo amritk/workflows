@@ -24,9 +24,18 @@ import { pathToFileURL } from "node:url"
 /**
  * Every platform the workflow builds. `asset` is the target triple with the
  * vendor and ABI dropped (`x86_64-linux`), the spelling nish's own release
- * assets use; `host` is `uname -s`-`uname -m` on the runner, checked before a
- * binary is labelled with the asset. `brew` and `aur` are what Homebrew and
- * pacman call the same machine.
+ * assets use; `host` is `uname -s`-`uname -m` on the runner that builds it,
+ * checked before a binary is labelled with the asset. `brew` and `aur` are
+ * what Homebrew and pacman call the same machine, or null where they do not
+ * install it.
+ *
+ * A target with a `cross` triple is cross-linked on its Linux `runner`
+ * (`nish --target <cross>`, with the `apt` packages it links against), and its
+ * binary is run, smoke-tested and npm-installed on `test`, a runner of its own
+ * platform, in the verify job. A native target is built and tested on
+ * `runner` alone. `exe` is the binary's file name suffix and `archive` the
+ * extension of the release file holding it: Windows gets `<bin>.exe` in a
+ * zip, which Explorer and PowerShell open without anything installed.
  */
 export const TARGETS = {
   "x86_64-linux": {
@@ -59,6 +68,19 @@ export const TARGETS = {
     os: "darwin",
     cpu: "x64",
     brew: ["macos", "intel"],
+    aur: null,
+  },
+  "x86_64-windows": {
+    runner: "ubuntu-24.04",
+    host: "Linux-x86_64",
+    cross: "x86_64-w64-windows-gnu",
+    apt: "gcc-mingw-w64-x86-64",
+    test: "windows-2025",
+    os: "win32",
+    cpu: "x64",
+    exe: ".exe",
+    archive: "zip",
+    brew: null,
     aur: null,
   },
 }
@@ -143,8 +165,12 @@ export const parseSums = (text) => {
  */
 const platformAssets = () => Object.fromEntries(Object.entries(TARGETS).map(([asset, t]) => [`${t.os}-${t.cpu}`, asset]))
 
-/** The tarball a release attaches for one asset; every channel names it. */
+/** The tarball a release attaches for one Unix asset; every channel names it. */
 export const tarballName = (bin, version, asset) => `${bin}-${version}-${asset}.tar.gz`
+
+/** The file a release attaches for any asset: the tarball, or Windows' zip. */
+export const archiveName = (bin, version, asset) =>
+  `${bin}-${version}-${asset}.${TARGETS[asset]?.archive ?? "tar.gz"}`
 
 /** The module a release attaches for the WebAssembly build. */
 export const wasmName = (bin, version) => `${bin}-${version}-${WASM_ASSET}.wasm`
@@ -172,8 +198,19 @@ export const rows = (targetsJson) => {
     fail(`unknown target ${unknown.join(", ")}; known: ${Object.keys(TARGETS).join(", ")}`)
   }
   return [...new Set(assets)].map((asset) => {
-    const { runner, host, os: platform, cpu } = TARGETS[asset]
-    return { asset, runner, host, os: platform, cpu }
+    const t = TARGETS[asset]
+    return {
+      asset,
+      runner: t.runner,
+      host: t.host,
+      os: t.os,
+      cpu: t.cpu,
+      cross: t.cross ?? "",
+      apt: t.apt ?? "",
+      test: t.test ?? t.runner,
+      exe: t.exe ?? "",
+      archive: t.archive ?? "tar.gz",
+    }
   })
 }
 
@@ -185,7 +222,7 @@ export const rows = (targetsJson) => {
  * installs it only on that machine, and on Linux `libc`, since the binary is
  * linked against glibc and would not start on musl (Alpine). It declares no
  * `bin`; the command is the main package's, which its install script points
- * at this binary, run where it lies.
+ * at this binary, run where it lies (on Windows, the launcher runs it).
  */
 export const platformPackage = (stage, asset, version, npmName, meta = {}) => {
   const target = TARGETS[asset] ?? fail(`unknown target ${asset}`)
@@ -216,7 +253,8 @@ export const platformPackage = (stage, asset, version, npmName, meta = {}) => {
  * The launcher npm links as the command. It finds the platform package by
  * node's module resolution, so it works wherever npm put it, and runs the
  * binary by its absolute path, so a binary can find files beside itself from
- * `argv[0]` even where there is no `/proc/self/exe`. With `wasm`, a machine
+ * `argv[0]` even where there is no `/proc/self/exe`. On Windows the binary is
+ * `bin/<bin>.exe`. With `wasm`, a machine
  * with no prebuilt binary installed runs `<npm-name>-wasm32-wasi` instead
  * when that is installed, and is told to install it when it is not.
  */
@@ -246,7 +284,8 @@ const installed = (pkg, file) => {
 }
 const asset = ASSETS[\`\${process.platform}-\${process.arch}\`]
 const pkg = asset === undefined ? null : \`${npmName}-\${asset}\`
-let command = pkg === null ? null : installed(pkg, ${JSON.stringify(bin)})
+const exe = process.platform === "win32" ? ".exe" : ""
+let command = pkg === null ? null : installed(pkg, \`${bin}\${exe}\`)
 let args = process.argv.slice(2)
 if (command === null && WASM !== null) {
   // The WebAssembly build, under this same node.
@@ -295,9 +334,11 @@ process.exit(result.status ?? 1)
  * `npm rebuild`, which runs this again.
  *
  * Anything that stops it (install scripts turned off, as pnpm and bun do by
- * default; Yarn PnP; Windows, which has no prebuilt binary and runs commands
- * through node; no platform package installed; a read-only `node_modules`)
- * leaves the launcher, which works without it. It never fails an install.
+ * default; Yarn PnP; no platform package installed; a read-only
+ * `node_modules`) leaves the launcher, which works without it. It never fails
+ * an install. On Windows it does nothing: npm runs a command there through
+ * its own shims, which start node on the launcher, so a sh script in its
+ * place would not run.
  */
 export const postinstall = (npmName, bin) => {
   return `#!/usr/bin/env node
@@ -317,7 +358,7 @@ const musl = process.platform === "linux" && !process.report?.getReport?.().head
 const quote = (text) => \`'\${text.split("'").join("'\\\\''")}'\`
 let temp = null
 try {
-  if (asset !== undefined && !musl && process.versions.pnp === undefined) {
+  if (asset !== undefined && process.platform !== "win32" && !musl && process.versions.pnp === undefined) {
     const pkg = \`${npmName}-\${asset}\`
     const binary = join(dirname(createRequire(import.meta.url).resolve(\`\${pkg}/package.json\`)), "bin", ${JSON.stringify(bin)})
     if (existsSync(binary)) {
@@ -549,7 +590,7 @@ export const formula = (flags) => {
     fail(`${flags.sums} lists no ${flags.bin} tarball for ${flags.version}`)
   }
   const block = (os, cpu) => {
-    const asset = assets.find((a) => TARGETS[a].brew[0] === os && TARGETS[a].brew[1] === cpu)
+    const asset = assets.find((a) => TARGETS[a].brew?.[0] === os && TARGETS[a].brew?.[1] === cpu)
     if (asset === undefined) {
       return []
     }
